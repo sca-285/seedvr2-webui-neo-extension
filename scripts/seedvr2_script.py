@@ -150,12 +150,27 @@ def model_choices():
 def _memory_manager():
     """The Forge-family loader, under whichever name this build uses."""
     for path in ("backend.memory_management",              # Forge, Forge Classic / Neo
-                 "ldm_patched.modules.model_management"):  # reForge
+                 "ldm_patched.modules.model_management",   # reForge (older builds)
+                 "comfy.model_management"):                # reForge (new builds vendor ComfyUI as comfy/)
         try:
-            return importlib.import_module(path)
+            manager = importlib.import_module(path)
         except Exception:
             continue
+        if callable(getattr(manager, "unload_all_models", None)):
+            return manager
     return None
+
+
+def _free_vram(manager):
+    """Unload everything the Forge-family memory manager holds on the GPU."""
+    if manager is None:
+        return
+    try:
+        manager.unload_all_models()
+        if callable(getattr(manager, "soft_empty_cache", None)):
+            manager.soft_empty_cache()
+    except Exception as exc:
+        print(f"[SeedVR2] Could not free VRAM through {manager.__name__}: {exc}")
 
 
 def _model_is_real():
@@ -171,17 +186,21 @@ def offload_sd_model():
     if getattr(shared, "sd_model", None) is None:
         return lambda: None
 
+    manager = _memory_manager()
+
     # A1111, Forge and reForge: the pair they already document.
     if callable(getattr(sd_models, "reload_model_weights", None)):
         sd_models.unload_model_weights()
+        # reForge keeps the UNet/CLIP/VAE in the memory manager's loaded-model
+        # list, which unload_model_weights() alone does not empty. Drop those
+        # too, or the VRAM stays taken. On Forge this is already done, so the
+        # second call finds nothing to unload.
+        _free_vram(manager)
         return sd_models.reload_model_weights
 
     # Forge Classic (Neo). Its unload_model_weights() is a one-way door.
-    manager = _memory_manager()
-    if manager is not None and callable(getattr(manager, "unload_all_models", None)):
-        manager.unload_all_models()
-        if callable(getattr(manager, "soft_empty_cache", None)):
-            manager.soft_empty_cache()
+    if manager is not None:
+        _free_vram(manager)
         return restore_sd_model
 
     # Nothing better left: take the destructive route, then rebuild.
